@@ -873,10 +873,25 @@ if !modelPath.isEmpty {
         config.computeUnits = .cpuAndNeuralEngine
         let sourceURL = URL(fileURLWithPath: modelPath)
 
-        // Compile .mlpackage at runtime (no xcrun coremlc needed)
+        // Compile .mlpackage at runtime (no xcrun coremlc needed).
+        // If TMPDIR_BASE env var is set, save the compiled model there so we
+        // can reuse it on the next invocation (avoids recompiling under CPU load).
         let compiledURL: URL
         if modelPath.hasSuffix(".mlpackage") {
-            compiledURL = try MLModel.compileModel(at: sourceURL)
+            let tmpdir = ProcessInfo.processInfo.environment["TMPDIR_BASE"] ?? ""
+            let cachedURL = tmpdir.isEmpty ? nil :
+                URL(fileURLWithPath: tmpdir).appendingPathComponent("ane_compiled.mlmodelc")
+
+            if let cached = cachedURL, FileManager.default.fileExists(atPath: cached.path) {
+                compiledURL = cached  // reuse pre-compiled model
+            } else {
+                compiledURL = try MLModel.compileModel(at: sourceURL)
+                // Save compiled model for reuse so stress run doesn't pay compile cost
+                if let dest = cachedURL {
+                    try? FileManager.default.removeItem(at: dest)
+                    try? FileManager.default.copyItem(at: compiledURL, to: dest)
+                }
+            }
         } else {
             compiledURL = sourceURL
         }
@@ -1011,16 +1026,25 @@ compile_swift_tools() {
 }
 
 generate_ane_model() {
-    # Try to generate a CoreML model using Python + coremltools
-    if ! command -v python3 &>/dev/null; then
+    # Find a Python that has coremltools — the script's PATH may put a Homebrew
+    # Python first that doesn't have coremltools (the system Python usually does).
+    local py=""
+    for _candidate in python3 /usr/bin/python3 python3.12 python3.11 python3.10 python3.9; do
+        if command -v "$_candidate" &>/dev/null && \
+           "$_candidate" -c "import coremltools" 2>/dev/null; then
+            py="$_candidate"
+            break
+        fi
+    done
+
+    if [ -z "$py" ]; then
+        echo "  ${C_DIM}coremltools not found — install with: pip3 install coremltools${C_RESET}"
         return 1
     fi
 
-    python3 -c "import coremltools" 2>/dev/null || return 1
-
     echo "  Generating CoreML model for ANE testing..."
     export TMPDIR_BASE
-    python3 << 'PYEOF' 2>/dev/null
+    "$py" << 'PYEOF' 2>/dev/null
 import coremltools as ct
 from coremltools.models.neural_network import NeuralNetworkBuilder
 import numpy as np
@@ -1094,6 +1118,17 @@ PYEOF
 
     if [ -d "$TMPDIR_BASE/ane_stress_model.mlpackage" ]; then
         echo "  ${C_GREEN}CoreML model generated for ANE${C_RESET}"
+
+        # Pre-compile the model NOW (while CPU is idle) so the stress test doesn't
+        # pay compilation cost later when all CPU cores are busy.
+        if [ -x "$TMPDIR_BASE/ane_stress" ]; then
+            echo "  Pre-compiling CoreML model (avoids compile overhead during stress)..."
+            "$TMPDIR_BASE/ane_stress" 0.001 "$TMPDIR_BASE/ane_stress_model.mlpackage" \
+                >/dev/null 2>&1 || true
+            if [ -d "$TMPDIR_BASE/ane_compiled.mlmodelc" ]; then
+                echo "  ${C_GREEN}CoreML model pre-compiled${C_RESET}"
+            fi
+        fi
         return 0
     else
         echo "  ${C_DIM}Could not generate CoreML model (coremltools issue?)${C_RESET}"
@@ -1279,7 +1314,10 @@ run_stress_tests() {
     # Start ANE stress
     if [ -x "$TMPDIR_BASE/ane_stress" ]; then
         local model_arg=""
-        if [ -d "$TMPDIR_BASE/ane_stress_model.mlpackage" ]; then
+        # Prefer pre-compiled .mlmodelc (no compilation cost at stress time)
+        if [ -d "$TMPDIR_BASE/ane_compiled.mlmodelc" ]; then
+            model_arg="$TMPDIR_BASE/ane_compiled.mlmodelc"
+        elif [ -d "$TMPDIR_BASE/ane_stress_model.mlpackage" ]; then
             model_arg="$TMPDIR_BASE/ane_stress_model.mlpackage"
         fi
         echo "  Starting ANE stress (CoreML)..."
